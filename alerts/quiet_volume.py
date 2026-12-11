@@ -16,6 +16,8 @@
   python3 quiet_volume.py --topic 내주제이름            # 장중 감시 (1분마다 확인)
   python3 quiet_volume.py --topic 내주제이름 --test     # 알림 테스트 한 번 보내기
   python3 quiet_volume.py --backtest                    # 최근 60일에 몇 번 울렸을지 계산
+  python3 quiet_volume.py --topic 내주제이름 --rebound  # 반등 신호(SOXX 20일선 회복, 주봉 RSI 30 복귀) 지금 점검
+  (감시 모드는 장 마감 뒤 16:10에 반등 신호도 하루 한 번 자동 점검)
 필요한 것: Python 3.8+, 인터넷. 설치할 패키지 없음. 주문은 절대 내지 않는다.
 """
 import argparse
@@ -145,15 +147,85 @@ def backtest(tickers, vol_x, move_k):
         print(f"  {sym:6s} {len(hits):3d}회 / {tested}일 (하루 {len(hits)/tested:.2f}회)  최근: {last}")
 
 
+REBOUND_MA_SYMBOL = "SOXX"
+REBOUND_RSI_SYMBOLS = ["SOXL", "SOXX", "NVDA"]
+STATE_FILE = __import__("pathlib").Path(__file__).with_name(".rebound_state.json")
+
+
+def fetch_daily(symbol):
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1y"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
+        res = json.load(r)["chart"]["result"][0]
+    out = []
+    for t, c in zip(res["timestamp"], res["indicators"]["quote"][0]["close"]):
+        if c is not None:
+            out.append((dt.datetime.fromtimestamp(t, NY).date(), c))
+    return out
+
+
+def weekly_rsi(daily, n=14):
+    """주 마지막 거래일 종가로 주봉을 만들고 RSI(단순평균) 계산. (지난주 RSI, 이번주 RSI)"""
+    weeks = {}
+    for d, c in daily:
+        weeks[d.isocalendar()[:2]] = c
+    closes = list(weeks.values())
+
+    def rsi(cs):
+        ch = [cs[i] - cs[i - 1] for i in range(len(cs) - n, len(cs))]
+        up = sum(x for x in ch if x > 0); dn = -sum(x for x in ch if x < 0)
+        return 100.0 if dn == 0 else 100 - 100 / (1 + up / dn)
+    return rsi(closes[:-1]), rsi(closes)
+
+
+def rebound_check(topic, quiet=False):
+    """반등 신호 2가지. 새로 충족된 날에만 알림 (상태 파일로 중복 방지)."""
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    lines = []
+    daily = fetch_daily(REBOUND_MA_SYMBOL)
+    c = [x[1] for x in daily]
+    ma_now, ma_prev = sum(c[-20:]) / 20, sum(c[-21:-1]) / 20
+    day = str(daily[-1][0])
+    status = "위" if c[-1] > ma_now else "아래"
+    lines.append(f"{REBOUND_MA_SYMBOL} 종가 {c[-1]:.2f}, 20일선 {ma_now:.2f} ({status})")
+    if c[-2] <= ma_prev and c[-1] > ma_now and state.get("ma") != day:
+        state["ma"] = day
+        notify(topic, f"{REBOUND_MA_SYMBOL} 20일선 회복", f"{day} 종가 {c[-1]:.2f}가 20일 평균 {ma_now:.2f} 위로 올라섰습니다.")
+        lines.append("  → 알림 보냄: 20일선 회복")
+    for sym in REBOUND_RSI_SYMBOLS:
+        prev, now = weekly_rsi(fetch_daily(sym))
+        lines.append(f"{sym} 주봉 RSI {prev:.0f} → {now:.0f}")
+        key = f"rsi_{sym}"
+        if prev < 30 <= now and state.get(key) != day:
+            state[key] = day
+            notify(topic, f"{sym} 주봉 RSI 30 위로 복귀", f"{day} 기준 주봉 RSI {prev:.0f} → {now:.0f}. 과매도 구간 탈출 신호입니다.")
+            lines.append(f"  → 알림 보냄: {sym} RSI 복귀")
+    STATE_FILE.write_text(json.dumps(state))
+    if not quiet:
+        print("[반등 신호 점검] " + " | ".join(lines))
+    return lines
+
+
 def market_open(now):
     return now.weekday() < 5 and dt.time(9, 35) <= now.time() <= dt.time(16, 5)
 
 
 def watch(tickers, topic, vol_x, move_k):
     seen = set()
+    rebound_done = None
     print(f"감시 시작: {', '.join(tickers)} | 거래량 x{vol_x}, 변동 <= 평소 x{move_k} | 주문은 내지 않음")
+    try:
+        rebound_check(topic)
+    except Exception as e:
+        print(f"반등 신호 점검 오류: {e}")
     while True:
         now = dt.datetime.now(NY)
+        # 장 마감 뒤 하루 한 번 반등 신호 점검
+        if now.weekday() < 5 and now.time() >= dt.time(16, 10) and rebound_done != now.date():
+            try:
+                rebound_check(topic)
+                rebound_done = now.date()
+            except Exception as e:
+                print(f"반등 신호 점검 오류: {e}")
         if not market_open(now):
             print(f"{now:%m/%d %H:%M} 장 시간이 아님. 5분 뒤 다시 확인.", end="\r")
             time.sleep(300)
@@ -187,9 +259,12 @@ def main():
     ap.add_argument("--move-k", type=float, default=MOVE_K)
     ap.add_argument("--backtest", action="store_true")
     ap.add_argument("--test", action="store_true", help="테스트 알림 한 번 보내고 끝")
+    ap.add_argument("--rebound", action="store_true", help="반등 신호(SOXX 20일선, 주봉 RSI 30)만 지금 점검")
     a = ap.parse_args()
     tickers = [t.strip().upper() for t in a.tickers.split(",") if t.strip()]
-    if a.backtest:
+    if a.rebound:
+        rebound_check(a.topic)
+    elif a.backtest:
         backtest(tickers, a.vol_x, a.move_k)
     elif a.test:
         notify(a.topic, "테스트 알림", "휴대폰과 PC에 이 알림이 보이면 설정 완료입니다.")
