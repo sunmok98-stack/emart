@@ -171,6 +171,8 @@ def weekly_rsi(daily, n=14):
     closes = list(weeks.values())
 
     def rsi(cs):
+        if len(cs) < n + 1:
+            return float("nan")  # 주봉이 너무 적으면 판단 보류
         ch = [cs[i] - cs[i - 1] for i in range(len(cs) - n, len(cs))]
         up = sum(x for x in ch if x > 0); dn = -sum(x for x in ch if x < 0)
         return 100.0 if dn == 0 else 100 - 100 / (1 + up / dn)
